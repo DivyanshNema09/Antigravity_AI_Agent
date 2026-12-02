@@ -12,47 +12,161 @@ import type {
 const DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite";
 const FALLBACK_MODELS = ["gemini-3.5-flash-lite", "gemini-2.5-flash", "gemini-3.8-flash"];
 
+const DEFAULT_OPENROUTER_MODEL = "openrouter/free";
+const OPENROUTER_FALLBACK_MODELS = [
+  "openrouter/free",
+  "meta-llama/llama-3.3-70b-instruct:free",
+  "qwen/qwen-2.5-72b-instruct:free",
+  "mistralai/mistral-small-3.1-24b-instruct:free",
+];
+
 const exhaustedOrMissingModels = new Set<string>();
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-// Concurrency limiter for Gemini (max 2 parallel calls to avoid free-tier 429 bursts)
-const MAX_GEMINI_CONCURRENT = 2;
-let geminiActive = 0;
-const geminiQueue: Array<() => void> = [];
+// Concurrency limiter (max 2 parallel LLM calls to avoid free-tier 429 bursts)
+const MAX_LLM_CONCURRENT = 2;
+let llmActive = 0;
+const llmQueue: Array<() => void> = [];
 
-async function withGeminiLimit<T>(fn: () => Promise<T>): Promise<T> {
-  if (geminiActive >= MAX_GEMINI_CONCURRENT) {
+async function withLlmLimit<T>(fn: () => Promise<T>): Promise<T> {
+  if (llmActive >= MAX_LLM_CONCURRENT) {
     await new Promise<void>((resolve) => {
-      geminiQueue.push(() => {
-        geminiActive += 1;
+      llmQueue.push(() => {
+        llmActive += 1;
         resolve();
       });
     });
   } else {
-    geminiActive += 1;
+    llmActive += 1;
   }
 
   try {
     return await fn();
   } finally {
-    geminiActive = Math.max(0, geminiActive - 1);
-    const next = geminiQueue.shift();
+    llmActive = Math.max(0, llmActive - 1);
+    const next = llmQueue.shift();
     if (next) next();
   }
 }
 
-function getCandidateModels(primaryModel: string): string[] {
-  const ordered = Array.from(new Set([primaryModel, ...FALLBACK_MODELS]));
+function getCandidateModels(primaryModel: string, fallbacks: string[]): string[] {
+  const ordered = Array.from(new Set([primaryModel, ...fallbacks]));
   const available = ordered.filter((m) => !exhaustedOrMissingModels.has(m));
   return available.length > 0 ? available : ordered;
 }
 
-async function generateJsonText(prompt: string): Promise<string | undefined> {
-  const { ai, model: primaryModel } = getGeminiClient();
+function getOpenRouterKey(): string | undefined {
+  const explicit =
+    process.env.OPENROUTER_API_KEY?.trim() ||
+    process.env.ROUTER_API_KEY?.trim();
+  if (explicit) return explicit;
+  const geminiKey = process.env.GEMINI_API_KEY?.trim();
+  if (geminiKey && geminiKey.startsWith("sk-or-")) return geminiKey;
+  return undefined;
+}
 
-  return withGeminiLimit(async () => {
-    const candidates = getCandidateModels(primaryModel);
+async function generateWithOpenRouter(
+  apiKey: string,
+  prompt: string
+): Promise<string | undefined> {
+  const primary = process.env.OPENROUTER_MODEL?.trim() || DEFAULT_OPENROUTER_MODEL;
+  const candidates = getCandidateModels(primary, OPENROUTER_FALLBACK_MODELS);
+  let lastError: unknown;
+
+  for (const model of candidates) {
+    let useJsonFormat = true;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const body: Record<string, unknown> = {
+          model,
+          messages: [
+            {
+              role: "system",
+              content:
+                "You are a precise JSON API. Return only strictly valid JSON with no markdown or extra commentary.",
+            },
+            { role: "user", content: prompt },
+          ],
+          temperature: 0.2,
+        };
+        if (useJsonFormat) {
+          body.response_format = { type: "json_object" };
+        }
+
+        const res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${apiKey}`,
+            "Content-Type": "application/json",
+            "HTTP-Referer": "http://localhost:3000",
+            "X-Title": "Opportunity Radar",
+          },
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(45_000),
+        });
+
+        if (res.status === 401 || res.status === 403) {
+          throw new Error("OpenRouter API key invalid (401)");
+        }
+
+        if (res.status === 400 && useJsonFormat) {
+          // Some free providers reject response_format: json_object; retry without it
+          useJsonFormat = false;
+          continue;
+        }
+
+        if (res.status === 429) {
+          if (attempt === 0) {
+            console.warn(`[OpenRouter] ${model} hit 429, retrying in 3s...`);
+            await sleep(3000);
+            continue;
+          }
+          console.warn(`[OpenRouter] ${model} still rate-limited; trying fallback model.`);
+          break;
+        }
+
+        if (res.status === 404 || res.status === 402) {
+          exhaustedOrMissingModels.add(model);
+          break;
+        }
+
+        if (!res.ok) {
+          const errText = await res.text().catch(() => "");
+          throw new Error(`OpenRouter error ${res.status}: ${errText.slice(0, 200)}`);
+        }
+
+        const data = (await res.json()) as {
+          choices?: Array<{ message?: { content?: string } }>;
+        };
+        return data.choices?.[0]?.message?.content;
+      } catch (err) {
+        lastError = err;
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/401|api key/i.test(msg)) throw err;
+        if (attempt === 0 && /timeout|fetch|network/i.test(msg)) {
+          await sleep(2000);
+          continue;
+        }
+        break;
+      }
+    }
+  }
+
+  throw lastError instanceof Error
+    ? lastError
+    : new Error("OpenRouter request failed across all models");
+}
+
+async function generateJsonText(prompt: string): Promise<string | undefined> {
+  return withLlmLimit(async () => {
+    const openRouterKey = getOpenRouterKey();
+    if (openRouterKey) {
+      return generateWithOpenRouter(openRouterKey, prompt);
+    }
+
+    const { ai, model: primaryModel } = getGeminiClient();
+    const candidates = getCandidateModels(primaryModel, FALLBACK_MODELS);
     let lastError: unknown;
 
     for (const candidateModel of candidates) {
@@ -96,7 +210,6 @@ async function generateJsonText(prompt: string): Promise<string | undefined> {
             break;
           }
 
-          // Transient network error: try next candidate
           if (/fetch failed|timeout|network/i.test(msg)) {
             console.warn(
               `[Gemini] Network error on ${candidateModel}; trying next fallback model.`
@@ -220,7 +333,14 @@ Return strictly valid JSON array of up to 8 objects:
 [{ "url": "...", "reason": "short reason why it is promising and current" }]`;
 
   const rawText = await generateJsonText(prompt);
-  const parsed = parseJsonSafe<TriagedUrl[]>(rawText, []);
+  const parsedRaw = parseJsonSafe<TriagedUrl[] | Record<string, unknown>>(rawText, []);
+  const parsed = Array.isArray(parsedRaw)
+    ? parsedRaw
+    : Array.isArray(parsedRaw.urls)
+      ? (parsedRaw.urls as TriagedUrl[])
+      : Array.isArray(parsedRaw.results)
+        ? (parsedRaw.results as TriagedUrl[])
+        : [];
   if (!Array.isArray(parsed)) return [];
   return parsed
     .filter((item) => item && typeof item.url === "string" && item.url.startsWith("http"))
@@ -284,8 +404,18 @@ Page Text:
 ${truncatedText}`;
 
   const rawText = await generateJsonText(prompt);
-  const parsed = parseJsonSafe<Array<Record<string, unknown>>>(rawText, []);
-  if (!Array.isArray(parsed)) return [];
+  const parsedRaw = parseJsonSafe<
+    Array<Record<string, unknown>> | Record<string, unknown>
+  >(rawText, []);
+  const parsed = Array.isArray(parsedRaw)
+    ? parsedRaw
+    : Array.isArray(parsedRaw.opportunities)
+      ? (parsedRaw.opportunities as Array<Record<string, unknown>>)
+      : Array.isArray(parsedRaw.items)
+        ? (parsedRaw.items as Array<Record<string, unknown>>)
+        : Array.isArray(parsedRaw.results)
+          ? (parsedRaw.results as Array<Record<string, unknown>>)
+          : [];
 
   return parsed.slice(0, 10).map((item) => {
     const rawType = String(item.type ?? "Opportunity");
